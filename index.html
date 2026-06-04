@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, maximum-scale=1" />
-  <title>Hot Tub Chemistry</title>
+  <title>Tub Chemist</title>
 
   <!-- iOS PWA meta tags -->
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="Hot Tub" />
+  <meta name="apple-mobile-web-app-title" content="Tub Chemist" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#f5f5f7" />
   <meta name="format-detection" content="telephone=no" />
@@ -536,35 +536,74 @@ function analyze(v, volume, userChemicals = {}) {
     if (ccHigh) {
       const p = getChem('chlorine');
       const altShock = getChem('nonChlorineShock');
-      const targetFC = Math.max(10, cc * 10);
-      const fcNeeded = targetFC - fc;
-      const tsp = (fcNeeded / 5) * p.tspFactor * scale;
+      const cyaElevated = cya !== null && cya >= 50;
+      const cyaHigh = cya !== null && cya >= 80;
       const mpsTsp = altShock ? altShock.tspFactor * scale : null;
-      out.push({
-        key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
-        range: '< 0.5', status: 'high',
-        chemical: p.recName, amountTsp: tsp,
-        action: 'shock the tub', acid: false,
-        currentValue: fc, targetValue: targetFC, ppmChange: fcNeeded,
-        advice: [
-          `Shock with ${formatTsp(tsp)} of **Chlorine** — pushes free chlorine to ~${targetFC.toFixed(0)} ppm.`,
-          ...(mpsTsp ? [`Or ${formatTsp(mpsTsp)} of **Non-Chlorine Shock** — won't raise chlorine.`] : []),
-        ],
-        math: `When combined chlorine is high, you need to push the free chlorine to about 10× that level to fully sanitize and burn off the used-up chlorine. That's why this dose is so much bigger than usual.`,
-        jets: JETS.noAir, jetsNote: 'Air off-gasses chlorine. Cover off after to let free chlorine drop.',
-        waitMinutes: null, waitAfter: 'until free chlorine drops below 5 ppm',
-      });
+
+      if (cyaElevated && mpsTsp) {
+        // CYA is elevated → MPS becomes primary. Dichlor would push CYA higher.
+        const targetFC = Math.max(10, cc * 10);
+        const fcNeeded = targetFC - fc;
+        const dichlorTsp = (fcNeeded / 5) * p.tspFactor * scale;
+        out.push({
+          key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
+          range: '< 0.5', status: 'high',
+          chemical: altShock.recName, amountTsp: mpsTsp,
+          action: 'shock the tub', acid: false,
+          currentValue: fc, targetValue: null, ppmChange: null,
+          advice: [
+            `Shock with ${formatTsp(mpsTsp)} of **Non-Chlorine Shock** — oxidizes contaminants without adding chlorine.`,
+            cyaHigh
+              ? `Avoid chlorine shock. Your cyanuric acid is at ${cya} ppm — adding chlorine here would push it higher and worsen the underlying issue. Plan a partial drain (see top of page).`
+              : `Better than chlorine shock here. Your cyanuric acid is at ${cya} ppm — chlorine shock would add ~9 more ppm of CYA per 10 ppm of chlorine, building toward the level where you'd need to drain anyway.`,
+          ],
+          math: `MPS (non-chlorine shock) oxidizes combined chlorine without raising free chlorine or adding stabilizer. With cyanuric acid already elevated, this avoids making the bigger problem worse.`,
+          jets: JETS.noAir, jetsNote: 'Mixing only.',
+          waitMinutes: 30, waitAfter: '30 min before re-testing',
+        });
+      } else {
+        // Normal shock — dichlor primary, MPS alternative
+        const targetFC = Math.max(10, cc * 10);
+        const fcNeeded = targetFC - fc;
+        const tsp = (fcNeeded / 5) * p.tspFactor * scale;
+        out.push({
+          key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
+          range: '< 0.5', status: 'high',
+          chemical: p.recName, amountTsp: tsp,
+          action: 'shock the tub', acid: false,
+          currentValue: fc, targetValue: targetFC, ppmChange: fcNeeded,
+          advice: [
+            `Shock with ${formatTsp(tsp)} of **Chlorine** — pushes free chlorine to ~${targetFC.toFixed(0)} ppm.`,
+            ...(mpsTsp ? [`Or ${formatTsp(mpsTsp)} of **Non-Chlorine Shock** — won't raise chlorine.`] : []),
+          ],
+          math: `When combined chlorine is high, you need to push the free chlorine to about 10× that level to fully sanitize and burn off the used-up chlorine. That's why this dose is so much bigger than usual.`,
+          jets: JETS.noAir, jetsNote: 'Air off-gasses chlorine. Cover off after to let free chlorine drop.',
+          waitMinutes: null, waitAfter: 'until free chlorine drops below 5 ppm',
+        });
+      }
     } else if (fc < 3) {
       const p = getChem('chlorine');
-      const tsp = ((4 - fc) / 5) * p.tspFactor * scale;
+      // CYA-aware target: with elevated CYA, free chlorine has to be higher to be effective
+      const cyaElevated = cya !== null && cya >= 50;
+      const cyaHigh = cya !== null && cya >= 80;
+      const target = cyaHigh ? 6 : cyaElevated ? 5 : 4;
+      const tsp = ((target - fc) / 5) * p.tspFactor * scale;
+      const cyaNote = cyaHigh
+        ? `Targeting ${target} ppm because your cyanuric acid is at ${cya} ppm — at that level, chlorine is much less effective and needs to be higher. **The real fix is a partial drain** (see top of page) — chasing higher chlorine here just adds more CYA.`
+        : cyaElevated
+        ? `Targeting ${target} ppm instead of 4 because your cyanuric acid is at ${cya} ppm — elevated CYA binds free chlorine and reduces its sanitizing power.`
+        : null;
       out.push({
         key: 'freeCl', label: 'Free Chlorine', value: `${fc}`, unit: 'ppm',
         range: '3–5', status: 'low',
         chemical: p.recName, amountTsp: tsp,
         action: 'raise free chlorine', acid: false,
-        currentValue: fc, targetValue: 4, ppmChange: 4 - fc,
-        advice: [`Add ${formatTsp(tsp)} of **${p.recName}** to bring free chlorine to ~4 ppm.`],
-        math: `To raise free chlorine by ${(4 - fc).toFixed(1)} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp of chlorine granules.`,
+        currentValue: fc, targetValue: target, ppmChange: target - fc,
+        advice: [
+          `Add ${formatTsp(tsp)} of **${p.recName}** to bring free chlorine to ~${target} ppm.`,
+          ...(cyaNote ? [cyaNote] : []),
+        ],
+        math: `To raise free chlorine by ${(target - fc).toFixed(1)} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp of chlorine granules.`,
         jets: JETS.noAir, jetsNote: 'Air can off-gas chlorine — keep it off.',
       });
     } else if (fc > 5) {
@@ -635,11 +674,27 @@ function analyze(v, volume, userChemicals = {}) {
         jets: JETS.either, jetsNote: 'Mixing only.',
       });
     } else if (cya > 50) {
-      const drainPct = ((cya - 40) / cya) * 100;
+      const targetCya = 30;
+      const drainPct = ((cya - targetCya) / cya) * 100;
+      const drainLabel = drainPct < 35 ? 'about ⅓ of the water' :
+                          drainPct < 55 ? 'about half the water' :
+                          drainPct < 70 ? 'about ⅔ of the water' :
+                          drainPct < 80 ? 'about ¾ of the water' :
+                          '¾ or more of the water';
+      const urgent = cya >= 80;
       out.push({
         key: 'cya', label: 'Cyanuric Acid', value: `${cya}`, unit: 'ppm',
         range: '30–50', status: 'high',
-        advice: [`Can't be lowered chemically. Drain ~${drainPct.toFixed(0)}% and refill.`],
+        advice: urgent
+          ? [
+              `**Drain and refill ${drainLabel}** to reduce cyanuric acid. At ${cya} ppm, chlorine is meaningfully less effective and you'll need to keep dosing higher to compensate.`,
+              `CYA only comes out by dilution. Aim to land near 30 ppm after refill.`,
+              `Going forward: consider switching to cal-hypo or liquid chlorine for routine dosing — they sanitize without adding CYA. Keep dichlor only for fast granular shock when needed.`,
+            ]
+          : [
+              `**Plan a partial drain** in the next few weeks — drain and refill ${drainLabel} to bring CYA back near 30 ppm.`,
+              `CYA only comes out by dilution. It's manageable now but will keep building if you continue dosing with dichlor.`,
+            ],
       });
     } else {
       out.push({ key: 'cya', label: 'Cyanuric Acid', value: `${cya}`, unit: 'ppm', range: '30–50', status: 'ok', advice: 'In range.' });
@@ -2156,9 +2211,28 @@ function Pager({ currentPage, onPageChange, children }) {
 }
 
 // Fields panel — shared by Full and Basic pages
-function FieldsPage({ fields, values, onTapField, onAnalyze, onReset, showReset }) {
+function FieldsPage({ fields, values, onTapField, onAnalyze, onReset, showReset, cyaHint }) {
   return (
     <>
+      {cyaHint && (
+        <button
+          type="button"
+          onClick={cyaHint.onSwitch}
+          className="w-full mb-3 rounded-2xl bg-[#007aff]/8 border border-[#007aff]/20 px-4 py-3 flex items-start gap-2.5 text-left active:bg-[#007aff]/12"
+          style={{ WebkitTapHighlightColor: 'transparent' }}
+        >
+          <Beaker size={15} strokeWidth={2.2} className="text-[#007aff] mt-0.5 shrink-0" />
+          <div className="flex-1 min-w-0">
+            <div className="text-[13px] text-[#1d1d1f] font-medium leading-snug">
+              {cyaHint.daysAgo === null ? 'Test cyanuric acid soon' : `Test cyanuric acid soon — last checked ${cyaHint.daysAgo} days ago`}
+            </div>
+            <div className="text-[11.5px] text-[#86868b] mt-0.5 leading-snug">
+              Tap to switch to Full test
+            </div>
+          </div>
+          <ChevronRight size={14} strokeWidth={2.2} className="text-[#007aff] mt-1 shrink-0" />
+        </button>
+      )}
       <section className="bg-white rounded-2xl border border-black/5 shadow-sm overflow-hidden">
         {fields.map((f, i) => (
           <ValueRow
@@ -2212,6 +2286,29 @@ function HotTubChemistry() {
 
   const [stepStates, setStepStates] = useState({});
   const [now, setNow] = useState(Date.now());
+
+  // Compute days since last CYA test from history
+  const daysSinceLastCYA = useMemo(() => {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const v = history[i].values?.cya;
+      if (v != null && String(v).trim() !== '') {
+        return Math.floor((Date.now() - history[i].ts) / (1000 * 60 * 60 * 24));
+      }
+    }
+    return null; // never tested
+  }, [history]);
+
+  // Show CYA-due hint on Basic page when never tested OR when more than 30 days ago
+  const cyaHint = useMemo(() => {
+    if (daysSinceLastCYA !== null && daysSinceLastCYA < 30) return null;
+    return {
+      daysAgo: daysSinceLastCYA,
+      onSwitch: () => {
+        setActivePage('full');
+        storageSet(KEY.mode, 'full');
+      },
+    };
+  }, [daysSinceLastCYA]);
 
   useEffect(() => {
     const i = setInterval(() => setNow(Date.now()), 1000);
@@ -2486,10 +2583,20 @@ function HotTubChemistry() {
                             onAnalyze={handleAnalyze}
                             onReset={handleReset}
                             showReset={anyValueEntered || !!results}
+                            cyaHint={cyaHint}
                           />
                         );
                       }
                       // Results
+                      const cyaVal = parseFloat(values.cya);
+                      const showDrainBanner = !isNaN(cyaVal) && cyaVal >= 50;
+                      const drainUrgent = !isNaN(cyaVal) && cyaVal >= 80;
+                      const drainPctNum = showDrainBanner ? ((cyaVal - 30) / cyaVal) * 100 : 0;
+                      const drainFractionLabel = drainPctNum < 35 ? 'about ⅓ of the water' :
+                                                  drainPctNum < 55 ? 'about half the water' :
+                                                  drainPctNum < 70 ? 'about ⅔ of the water' :
+                                                  drainPctNum < 80 ? 'about ¾ of the water' :
+                                                  '¾ or more of the water';
                       return (
                         <div key="results">
                           <div className="flex items-baseline justify-between mb-3 px-1">
@@ -2500,6 +2607,34 @@ function HotTubChemistry() {
                               <span className="text-[12px] text-[#86868b] font-medium tabular-nums">{completedCount}/{stepCount} done</span>
                             )}
                           </div>
+
+                          {showDrainBanner && (
+                            <div
+                              className={`mb-3 rounded-2xl border px-4 py-3.5 ${drainUrgent ? 'bg-[#ff3b30]/10 border-[#ff3b30]/30' : 'bg-[#ff9500]/10 border-[#ff9500]/30'}`}
+                            >
+                              <div className="flex items-start gap-2.5">
+                                <ShieldAlert
+                                  size={16}
+                                  strokeWidth={2.2}
+                                  className={`mt-0.5 shrink-0 ${drainUrgent ? 'text-[#ff3b30]' : 'text-[#ff9500]'}`}
+                                />
+                                <div className="text-[13px] text-[#1d1d1f] leading-snug">
+                                  <div className="font-semibold mb-1">
+                                    {drainUrgent ? 'Time to drain' : 'Drain coming up'}
+                                  </div>
+                                  <p className="mb-1.5">
+                                    Cyanuric acid is at <span className="font-semibold tabular-nums">{cyaVal} ppm</span>.
+                                    {drainUrgent
+                                      ? ' At this level, chlorine is significantly less effective.'
+                                      : " It's elevated and will keep climbing if you continue dosing with dichlor."}
+                                  </p>
+                                  <p>
+                                    <span className="font-semibold">Drain and refill {drainFractionLabel}</span> to bring CYA back near 30 ppm. CYA only comes out by dilution — nothing else removes it.
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                          )}
 
                           {sanityWarnings.length > 0 && (
                             <div className="mb-3 rounded-2xl bg-[#ff9500]/10 border border-[#ff9500]/20 px-4 py-3">
