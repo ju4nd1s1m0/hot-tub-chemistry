@@ -75,7 +75,12 @@ const KEY = {
   mode: 'hottub:mode:v1',
   history: 'hottub:history:v1',
   userChemicals: 'hottub:userChemicals:v1',
+  lastDrain: 'hottub:lastDrain:v1',
 };
+
+// Recommended max days between full drain & refill. Hot tubs are typically
+// drained every 3–4 months; with dichlor (which builds CYA) the shorter end is safer.
+const DRAIN_INTERVAL_DAYS = 90;
 
 async function storageGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -1790,6 +1795,187 @@ function ChemField({ label, value, onChange, placeholder, multiline, numeric, hi
   );
 }
 
+function formatDrainDate(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  return d.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
+function CarePage({ onBack, lastDrain, setLastDrain, userChemicals }) {
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [dateInput, setDateInput] = useState('');
+
+  const daysSince = lastDrain
+    ? Math.floor((Date.now() - new Date(lastDrain).getTime()) / (1000 * 60 * 60 * 24))
+    : null;
+  const overdue = daysSince != null && daysSince >= DRAIN_INTERVAL_DAYS;
+  const dateLabel = formatDrainDate(lastDrain);
+
+  const markToday = () => {
+    setLastDrain(new Date().toISOString());
+    setShowDatePicker(false);
+  };
+  const saveCustomDate = () => {
+    if (!dateInput) return;
+    // dateInput is YYYY-MM-DD from the date input; store as ISO at noon to avoid TZ slips
+    const d = new Date(dateInput + 'T12:00:00');
+    if (!isNaN(d.getTime())) {
+      setLastDrain(d.toISOString());
+      setShowDatePicker(false);
+      setDateInput('');
+    }
+  };
+
+  // Resolve the user's chemical names for the guide
+  const chemName = (id, fallback) => {
+    const c = getChem(id, userChemicals);
+    return c?.recName || fallback;
+  };
+
+  const steps = [
+    {
+      title: 'Fill with fresh water',
+      body: 'Fill to the normal line. If you have a hose pre-filter, use it — it cuts down on metals and reduces how much balancing you need.',
+    },
+    {
+      title: 'Circulate and warm up',
+      body: 'Run circulation with the cover on and let the water come up to temperature. Balancing is more accurate once it\u2019s warm and mixed.',
+    },
+    {
+      title: 'Set Total Alkalinity first',
+      body: `Test and adjust alkalinity to 80\u2013120 ppm before anything else \u2014 it buffers pH, so getting it right first keeps pH stable. Raise with ${chemName('alkalinityUp', 'Alkalinity Up')}.`,
+    },
+    {
+      title: 'Adjust pH',
+      body: `Once alkalinity is set, bring pH to 7.4\u20137.6. Raise with ${chemName('phUp', 'pH Up')}, lower with ${chemName('phDown', 'pH Down')}.`,
+    },
+    {
+      title: 'Set Calcium Hardness',
+      body: `Adjust calcium to 150\u2013250 ppm. Raise with ${chemName('calciumUp', 'Calcium Up')}. (Low calcium can let the water corrode equipment; high can scale.)`,
+    },
+    {
+      title: 'Add sanitizer last',
+      body: `With everything balanced, add ${chemName('chlorine', 'Chlorine')} to bring free chlorine into range. Doing this last means you\u2019re sanitizing into balanced water.`,
+    },
+    {
+      title: 'Retest after 24 hours',
+      body: 'Let it circulate, then retest everything and fine-tune. Use the Analyze tab for exact doses once you have your readings.',
+    },
+  ];
+
+  return (
+    <>
+      <header className="mb-5">
+        <button onClick={onBack} className="inline-flex items-center gap-1 text-[#007aff] mb-2 -ml-1 px-1 py-1 text-[15px] font-medium">
+          <ArrowLeft size={18} strokeWidth={2.2} /> Back
+        </button>
+        <h1 className="text-[#1d1d1f] text-[34px] font-bold tracking-tight leading-tight">Water care</h1>
+        <p className="mt-1 text-[#86868b] text-[15px] leading-snug">
+          Track your last water change and follow the fresh-fill steps.
+        </p>
+      </header>
+
+      {/* Drain tracker */}
+      <section className={`rounded-2xl border shadow-sm overflow-hidden mb-5 ${overdue ? 'bg-[#ff9500]/8 border-[#ff9500]/30' : 'bg-white border-black/5'}`}>
+        <div className="px-4 py-4">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert size={18} strokeWidth={2.2} className={`mt-0.5 shrink-0 ${overdue ? 'text-[#ff9500]' : 'text-[#86868b]'}`} />
+            <div className="flex-1 min-w-0">
+              <h3 className="text-[16px] font-semibold text-[#1d1d1f] leading-tight">Last water change</h3>
+              {lastDrain ? (
+                <p className="text-[14px] text-[#1d1d1f] mt-1">
+                  {dateLabel}
+                  <span className="text-[#86868b]"> · {daysSince === 0 ? 'today' : `${daysSince} day${daysSince === 1 ? '' : 's'} ago`}</span>
+                </p>
+              ) : (
+                <p className="text-[14px] text-[#86868b] mt-1">No water change logged yet.</p>
+              )}
+              {overdue && (
+                <p className="text-[12.5px] text-[#1d1d1f] mt-1.5 leading-snug">
+                  It's been over {DRAIN_INTERVAL_DAYS} days — consider draining and refilling. Fresh water resets cyanuric acid and other buildup.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex gap-2 mt-3.5">
+            <button
+              onClick={markToday}
+              className="flex-1 bg-[#007aff] text-white font-semibold py-2.5 rounded-xl text-[14px]"
+              style={{ backgroundColor: '#007aff', color: '#ffffff' }}
+            >
+              Mark drained today
+            </button>
+            <button
+              onClick={() => setShowDatePicker(v => !v)}
+              className="px-4 bg-[#f5f5f7] text-[#1d1d1f] py-2.5 rounded-xl font-medium text-[14px]"
+              style={{ backgroundColor: '#f5f5f7', color: '#1d1d1f' }}
+            >
+              Other date
+            </button>
+          </div>
+
+          {showDatePicker && (
+            <div className="mt-3 bg-[#f5f5f7] rounded-xl px-3.5 py-3">
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#86868b] mb-1.5">
+                Date of last drain
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="date"
+                  value={dateInput}
+                  max={new Date().toISOString().slice(0, 10)}
+                  onChange={e => setDateInput(e.target.value)}
+                  className="flex-1 bg-white border border-black/10 rounded-lg px-3 py-2 text-[14px] text-[#1d1d1f] outline-none focus:border-[#007aff]"
+                  style={{ color: '#1d1d1f', backgroundColor: '#ffffff' }}
+                />
+                <button
+                  onClick={saveCustomDate}
+                  disabled={!dateInput}
+                  className={`px-4 rounded-lg font-semibold text-[14px] text-white ${dateInput ? 'bg-[#007aff]' : 'bg-[#a1a1a6]'}`}
+                  style={dateInput ? { backgroundColor: '#007aff', color: '#fff' } : { backgroundColor: '#a1a1a6', color: '#fff' }}
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Fresh-fill startup guide */}
+      <div className="flex items-baseline justify-between mb-2 px-1">
+        <h2 className="text-[#1d1d1f] text-[20px] font-bold tracking-tight">Fresh-fill guide</h2>
+        <span className="text-[11px] text-[#a1a1a6]">After a drain & refill</span>
+      </div>
+      <p className="text-[13px] text-[#86868b] leading-snug mb-3 px-1">
+        The order matters: alkalinity buffers pH, so set it first, then pH, then the rest. Sanitizer goes in last, into already-balanced water.
+      </p>
+      <div className="space-y-2.5">
+        {steps.map((s, i) => (
+          <article key={i} className="bg-white rounded-2xl border border-black/5 shadow-sm px-4 py-3.5">
+            <div className="flex items-start gap-3">
+              <span className="shrink-0 w-7 h-7 rounded-full bg-[#007aff] text-white flex items-center justify-center text-[13px] font-bold tabular-nums"
+                    style={{ backgroundColor: '#007aff', color: '#ffffff' }}>
+                {i + 1}
+              </span>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-[15px] font-semibold text-[#1d1d1f] leading-tight">{s.title}</h3>
+                <p className="text-[13px] text-[#86868b] mt-1 leading-snug">{s.body}</p>
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+
+      <p className="mt-4 px-2 text-[11px] text-[#a1a1a6] leading-snug">
+        Tip: after refilling, mark the drain above so the reminder resets. Test 24 hours later for the most reliable readings.
+      </p>
+    </>
+  );
+}
+
 function MyChemicalsPage({ onBack, userChemicals, setUserChemicals }) {
   const [editingId, setEditingId] = useState(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
@@ -2278,6 +2464,12 @@ function HotTubChemistry() {
   const [results, setResults] = useState(null);
   const [history, setHistory] = useState([]);
   const [userChemicals, setUserChemicals] = useState({});
+  const [lastDrain, setLastDrainState] = useState(null);
+
+  const setLastDrain = (iso) => {
+    setLastDrainState(iso);
+    storageSet(KEY.lastDrain, iso || '');
+  };
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [volumeOpen, setVolumeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -2330,6 +2522,8 @@ function HotTubChemistry() {
       if (uc) {
         try { const obj = JSON.parse(uc); if (obj && typeof obj === 'object') setUserChemicals(obj); } catch {}
       }
+      const ld = await storageGet(KEY.lastDrain);
+      if (ld) setLastDrainState(ld);
     })();
   }, []);
 
@@ -2435,6 +2629,12 @@ function HotTubChemistry() {
   const daysSinceTest = lastTestAge ? Math.floor(lastTestAge / (1000 * 60 * 60 * 24)) : null;
   const showTestReminder = daysSinceTest != null && daysSinceTest >= 7 && view === 'analyze' && !results;
 
+  const daysSinceDrain = lastDrain
+    ? Math.floor((Date.now() - new Date(lastDrain).getTime()) / (1000 * 60 * 60 * 24))
+    : null;
+  const drainOverdue = daysSinceDrain != null && daysSinceDrain >= DRAIN_INTERVAL_DAYS;
+  const showDrainReminder = drainOverdue && view === 'analyze' && !results;
+
   return (
     <div className="min-h-screen w-full" style={{ background: C.bg, fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif', color: C.primary }}>
       <style>{`
@@ -2457,6 +2657,13 @@ function HotTubChemistry() {
             onBack={() => setView('analyze')}
             userChemicals={userChemicals}
             setUserChemicals={setUserChemicals}
+          />
+        ) : view === 'care' ? (
+          <CarePage
+            onBack={() => setView('analyze')}
+            lastDrain={lastDrain}
+            setLastDrain={setLastDrain}
+            userChemicals={userChemicals}
           />
         ) : (
           <>
@@ -2481,10 +2688,21 @@ function HotTubChemistry() {
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setView('care')}
+                  className="inline-flex items-center gap-1 text-[#1d1d1f] bg-white border border-black/5 rounded-full pl-2.5 pr-2.5 py-1.5 shadow-sm relative"
+                  style={{ backgroundColor: '#ffffff', color: '#1d1d1f' }}
+                >
+                  <Droplets size={13} strokeWidth={2.2} className="text-[#86868b]" />
+                  <span className="text-[12px] font-semibold">Care</span>
+                  {drainOverdue && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#ff9500] border-2 border-white" />
+                  )}
+                </button>
                 <button
                   onClick={() => setView('chemicals')}
-                  className="inline-flex items-center gap-1.5 text-[#1d1d1f] bg-white border border-black/5 rounded-full pl-2.5 pr-3 py-1.5 shadow-sm"
+                  className="inline-flex items-center gap-1 text-[#1d1d1f] bg-white border border-black/5 rounded-full pl-2.5 pr-2.5 py-1.5 shadow-sm"
                   style={{ backgroundColor: '#ffffff', color: '#1d1d1f' }}
                 >
                   <FlaskConical size={13} strokeWidth={2.2} className="text-[#86868b]" />
@@ -2492,7 +2710,7 @@ function HotTubChemistry() {
                 </button>
                 <button
                   onClick={() => setView('test')}
-                  className="inline-flex items-center gap-1.5 text-[#1d1d1f] bg-white border border-black/5 rounded-full pl-2.5 pr-3 py-1.5 shadow-sm"
+                  className="inline-flex items-center gap-1 text-[#1d1d1f] bg-white border border-black/5 rounded-full pl-2.5 pr-2.5 py-1.5 shadow-sm"
                   style={{ backgroundColor: '#ffffff', color: '#1d1d1f' }}
                 >
                   <Beaker size={13} strokeWidth={2.2} className="text-[#86868b]" />
@@ -2553,6 +2771,21 @@ function HotTubChemistry() {
                         <span className="font-semibold">Time to test.</span> It's been {daysSinceTest} days since your last test.
                       </div>
                     </div>
+                  )}
+
+                  {showDrainReminder && (
+                    <button
+                      type="button"
+                      onClick={() => setView('care')}
+                      className="w-full mb-4 rounded-2xl bg-[#ff9500]/10 border border-[#ff9500]/25 px-4 py-3 flex items-start gap-2.5 text-left active:bg-[#ff9500]/15"
+                      style={{ WebkitTapHighlightColor: 'transparent' }}
+                    >
+                      <ShieldAlert size={15} strokeWidth={2.2} className="text-[#ff9500] mt-0.5 shrink-0" />
+                      <div className="flex-1 text-[13px] text-[#1d1d1f] leading-snug">
+                        <span className="font-semibold">Time to drain.</span> It's been {daysSinceDrain} days since your last water change. Tap for the fresh-fill guide.
+                      </div>
+                      <ChevronRight size={14} strokeWidth={2.2} className="text-[#ff9500] mt-0.5 shrink-0" />
+                    </button>
                   )}
 
                   <Pager
