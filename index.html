@@ -140,8 +140,8 @@ const MY_CHEMICALS = [
   },
   {
     id: 'chlorine',
-    label: 'Chlorine',
-    recName: 'Chlorine',
+    label: 'Chlorine Granules',
+    recName: 'Chlorine Granules',
     productName: 'Spa 56 Chlorinating Granules',
     activeIngredient: 'Sodium dichloro-s-triazinetrione (dichlor) 99%',
     labelDose: '½ oz / 500 gal raises free chlorine to 2–3 ppm; 1 oz / 500 gal for shock',
@@ -149,6 +149,18 @@ const MY_CHEMICALS = [
     tspFactor: 1.2,
     usedFor: 'Sanitizer — raises free chlorine; also used for shock',
     shockTspFactor: 1.2,
+  },
+  {
+    // Label: 13 fl oz per 10,000 gal yields 1 ppm → 0.13 fl oz (0.78 tsp) per 100 gal per ppm → 3.9 tsp per 5 ppm
+    id: 'liquidChlorine',
+    label: 'Liquid Chlorine',
+    recName: 'Liquid Chlorine',
+    productName: 'Chlorinating Liquid 10%',
+    activeIngredient: 'Sodium hypochlorite 10%',
+    labelDose: '13 fl oz / 10,000 gal raises free chlorine 1 ppm; 64–128 fl oz / 10,000 gal for shock (5–10 ppm). Loses strength with age.',
+    unit: 5, unitName: 'ppm free chlorine',
+    tspFactor: 3.9,
+    usedFor: 'Sanitizer — raises free chlorine without adding cyanuric acid',
   },
   {
     id: 'calciumUp',
@@ -298,6 +310,46 @@ const CHEMICAL_PRESETS = {
       examples: 'Leisure Time Lithium Shock',
     },
   ],
+  // Rule of thumb: 1 gallon of X% liquid raises 10,000 gal by ~X ppm → (128 / X) fl oz per ppm.
+  // tspFactor = that ÷ 100 (per 100 gal) × 6 (tsp per fl oz) × 5 (ppm per unit) = 38.4 / X.
+  liquidChlorine: [
+    {
+      id: 'liquid-12-5',
+      label: 'Liquid Chlorine 12.5%',
+      productName: 'Liquid Chlorine 12.5%',
+      activeIngredient: 'Sodium hypochlorite 12.5%',
+      labelDose: '~10 fl oz / 10,000 gal raises free chlorine 1 ppm. Loses strength with age.',
+      tspFactor: 3.1,
+      examples: 'Pool-store liquid chlorine, liquid pool shock',
+    },
+    {
+      id: 'liquid-10',
+      label: 'Liquid Chlorine 10%',
+      productName: 'Chlorinating Liquid 10%',
+      activeIngredient: 'Sodium hypochlorite 10%',
+      labelDose: '13 fl oz / 10,000 gal raises free chlorine 1 ppm. Loses strength with age.',
+      tspFactor: 3.9,
+      examples: 'Big-box pool chlorinating liquid',
+    },
+    {
+      id: 'bleach-8',
+      label: 'Household Bleach 7.5–8.25%',
+      productName: 'Plain Household Bleach 7.5–8.25%',
+      activeIngredient: 'Sodium hypochlorite 7.5–8.25%',
+      labelDose: '~16 fl oz / 10,000 gal raises free chlorine 1 ppm',
+      tspFactor: 4.9,
+      examples: 'Plain concentrated bleach — unscented, not splashless',
+    },
+    {
+      id: 'bleach-6',
+      label: 'Household Bleach 6%',
+      productName: 'Plain Household Bleach 6%',
+      activeIngredient: 'Sodium hypochlorite 6%',
+      labelDose: '~21 fl oz / 10,000 gal raises free chlorine 1 ppm',
+      tspFactor: 6.4,
+      examples: 'Regular-strength bleach — unscented, not splashless',
+    },
+  ],
   calciumUp: [
     {
       id: 'cacl2-anhydrous',
@@ -389,7 +441,19 @@ function formatTsp(tsp) {
   return `${(tbsp / 16).toFixed(1)} cups`;
 }
 
-const ORDER = { alkalinity: 1, ph: 2, calcium: 3, cya: 4, combinedCl: 5, freeCl: 6 };
+// Liquid doses: spoons when small, fluid ounces from 1 fl oz up. 1 fl oz = 2 tbsp = 6 tsp.
+function formatLiquid(tsp) {
+  if (tsp == null || isNaN(tsp)) return '—';
+  if (tsp < 0.2) return 'a few drops';
+  if (tsp < 2.25) return formatTsp(tsp);
+  const tbsp = Math.round((tsp / 3) * 2) / 2; // nearest ½ tbsp
+  if (tbsp < 2) return `${tbsp} tbsp`;
+  if (tbsp < 16) return `${tbsp / 2} fl oz (${tbsp} tbsp)`;
+  const flOz = Math.round(tsp / 6);
+  return `${flOz} fl oz (${(flOz / 8).toFixed(1)} cups)`;
+}
+
+const ORDER ={ alkalinity: 1, ph: 2, calcium: 3, cya: 4, combinedCl: 5, freeCl: 6 };
 
 const JETS = {
   noAir:      { icon: Droplets, label: 'Jets · no air' },
@@ -533,82 +597,116 @@ function analyze(v, volume, userChemicals = {}) {
     }
   }
 
-  // Chlorine
+  // Chlorine — two products: granules and liquid. Each chlorine card gives a dose of both.
+  // Dichlor/trichlor granules add cyanuric acid with every dose; liquid (hypochlorite) adds none.
+  const granules = getChem('chlorine');
+  const liquid = getChem('liquidChlorine');
+  const granulesAddCya = /dichlor|trichlor|triazinetrione|isocyanur/i.test(granules.activeIngredient || '');
+  // Which one is listed first: liquid once this test shows CYA at/above target (30+);
+  // granules while CYA is low or wasn't tested.
+  const preferLiquid = granulesAddCya && cya !== null && cya >= 30;
+  const chlorineTsp = (chem, ppm) => (ppm / 5) * chem.tspFactor * scale;
+
   let cc = null;
   if (fc !== null && tc !== null) cc = Math.max(0, tc - fc);
   if (fc !== null) {
     const ccHigh = cc !== null && cc > 0.5;
+    const cyaElevated = cya !== null && cya >= 50;
+    const cyaHigh = cya !== null && cya >= 80;
     if (ccHigh) {
-      const p = getChem('chlorine');
       const altShock = getChem('nonChlorineShock');
-      const cyaElevated = cya !== null && cya >= 50;
-      const cyaHigh = cya !== null && cya >= 80;
       const mpsTsp = altShock ? altShock.tspFactor * scale : null;
+      const targetFC = Math.max(10, cc * 10);
+      const fcNeeded = targetFC - fc;
+      const granTsp = chlorineTsp(granules, fcNeeded);
+      const liqTsp = chlorineTsp(liquid, fcNeeded);
+      const shockCard = {
+        key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
+        range: '< 0.5', status: 'high', action: 'shock the tub', acid: false,
+      };
 
-      if (cyaElevated && mpsTsp) {
-        // CYA is elevated → MPS becomes primary. Dichlor would push CYA higher.
-        const targetFC = Math.max(10, cc * 10);
-        const fcNeeded = targetFC - fc;
-        const dichlorTsp = (fcNeeded / 5) * p.tspFactor * scale;
+      if (fcNeeded <= 0) {
+        // Free chlorine is already at shock level — more won't help.
         out.push({
-          key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
-          range: '< 0.5', status: 'high',
+          ...shockCard,
+          chemical: null, amountTsp: null,
+          currentValue: fc, targetValue: targetFC, ppmChange: 0,
+          advice: [
+            `Free chlorine is already at shock level (${fc} ppm) — don't add more. Leave the cover off and re-test in a few hours.`,
+            ...(mpsTsp ? [`To speed it up, add ${formatTsp(mpsTsp)} of **${altShock.recName}** — it won't raise chlorine.`] : []),
+          ],
+          jets: JETS.either, jetsNote: 'Cover off while it works.',
+          waitMinutes: null, waitAfter: null,
+        });
+      } else if (cyaElevated && mpsTsp) {
+        // CYA is elevated → chlorine shock is weak here, so non-chlorine shock goes first.
+        const chlorineNote = !granulesAddCya
+          ? `Chlorine shock is weaker with cyanuric acid at ${cya} ppm. If you'd rather use it: ${formatLiquid(liqTsp)} of **${liquid.recName}** or ${formatTsp(granTsp)} of **${granules.recName}**.`
+          : cyaHigh
+          ? `Skip chlorine shock for now. At ${cya} ppm of cyanuric acid it's much weaker, and **${granules.recName}** would push that number higher. Plan a partial drain (see top of page).`
+          : `Prefer chlorine? Use ${formatLiquid(liqTsp)} of **${liquid.recName}** — it adds no cyanuric acid. Skip the **${granules.recName}**: yours is already at ${cya} ppm.`;
+        out.push({
+          ...shockCard,
           chemical: altShock.recName, amountTsp: mpsTsp,
-          action: 'shock the tub', acid: false,
           currentValue: fc, targetValue: null, ppmChange: null,
           advice: [
-            `Shock with ${formatTsp(mpsTsp)} of **Non-Chlorine Shock** — oxidizes contaminants without adding chlorine.`,
-            cyaHigh
-              ? `Avoid chlorine shock. Your cyanuric acid is at ${cya} ppm — adding chlorine here would push it higher and worsen the underlying issue. Plan a partial drain (see top of page).`
-              : `Better than chlorine shock here. Your cyanuric acid is at ${cya} ppm — chlorine shock would add ~9 more ppm of CYA per 10 ppm of chlorine, building toward the level where you'd need to drain anyway.`,
+            `Shock with ${formatTsp(mpsTsp)} of **${altShock.recName}** — oxidizes contaminants without adding chlorine.`,
+            chlorineNote,
           ],
           math: `MPS (non-chlorine shock) oxidizes combined chlorine without raising free chlorine or adding stabilizer. With cyanuric acid already elevated, this avoids making the bigger problem worse.`,
           jets: JETS.noAir, jetsNote: 'Mixing only.',
           waitMinutes: 30, waitAfter: '30 min before re-testing',
         });
       } else {
-        // Normal shock — dichlor primary, MPS alternative
-        const targetFC = Math.max(10, cc * 10);
-        const fcNeeded = targetFC - fc;
-        const tsp = (fcNeeded / 5) * p.tspFactor * scale;
+        // Chlorine shock — both chlorines offered, non-chlorine shock as a third option
+        const advice = preferLiquid
+          ? [
+              `Shock with ${formatLiquid(liqTsp)} of **${liquid.recName}** — pushes free chlorine to ~${targetFC.toFixed(0)} ppm with no added cyanuric acid.`,
+              `Or ${formatTsp(granTsp)} of **${granules.recName}** — also adds about ${Math.round(fcNeeded * 0.9)} ppm of cyanuric acid.`,
+            ]
+          : [
+              `Shock with ${formatTsp(granTsp)} of **${granules.recName}** — pushes free chlorine to ~${targetFC.toFixed(0)} ppm.`,
+              `Or ${formatLiquid(liqTsp)} of **${liquid.recName}**${granulesAddCya ? ' — no added cyanuric acid' : ''}.`,
+            ];
+        if (mpsTsp) advice.push(`Or ${formatTsp(mpsTsp)} of **${altShock.recName}** — won't raise chlorine.`);
         out.push({
-          key: 'combinedCl', label: 'Shock — Combined chlorine high', value: `${cc.toFixed(1)}`, unit: 'ppm',
-          range: '< 0.5', status: 'high',
-          chemical: p.recName, amountTsp: tsp,
-          action: 'shock the tub', acid: false,
+          ...shockCard,
+          chemical: (preferLiquid ? liquid : granules).recName, amountTsp: preferLiquid ? liqTsp : granTsp,
           currentValue: fc, targetValue: targetFC, ppmChange: fcNeeded,
-          advice: [
-            `Shock with ${formatTsp(tsp)} of **Chlorine** — pushes free chlorine to ~${targetFC.toFixed(0)} ppm.`,
-            ...(mpsTsp ? [`Or ${formatTsp(mpsTsp)} of **Non-Chlorine Shock** — won't raise chlorine.`] : []),
-          ],
+          advice,
           math: `When combined chlorine is high, you need to push the free chlorine to about 10× that level to fully sanitize and burn off the used-up chlorine. That's why this dose is so much bigger than usual.`,
           jets: JETS.noAir, jetsNote: 'Air off-gasses chlorine. Cover off after to let free chlorine drop.',
           waitMinutes: null, waitAfter: 'until free chlorine drops below 5 ppm',
         });
       }
     } else if (fc < 3) {
-      const p = getChem('chlorine');
       // CYA-aware target: with elevated CYA, free chlorine has to be higher to be effective
-      const cyaElevated = cya !== null && cya >= 50;
-      const cyaHigh = cya !== null && cya >= 80;
       const target = cyaHigh ? 6 : cyaElevated ? 5 : 4;
-      const tsp = ((target - fc) / 5) * p.tspFactor * scale;
-      const cyaNote = cyaHigh
-        ? `Targeting ${target} ppm because your cyanuric acid is at ${cya} ppm — at that level, chlorine is much less effective and needs to be higher. **The real fix is a partial drain** (see top of page) — chasing higher chlorine here just adds more CYA.`
-        : cyaElevated
-        ? `Targeting ${target} ppm instead of 4 because your cyanuric acid is at ${cya} ppm — elevated CYA binds free chlorine and reduces its sanitizing power.`
-        : null;
+      const rise = target - fc;
+      const granTsp = chlorineTsp(granules, rise);
+      const liqTsp = chlorineTsp(liquid, rise);
+      const advice = preferLiquid
+        ? [
+            `Add ${formatLiquid(liqTsp)} of **${liquid.recName}** to bring free chlorine to ~${target} ppm — it adds no cyanuric acid.`,
+            `Or ${formatTsp(granTsp)} of **${granules.recName}**, but each dose raises cyanuric acid (yours is ${cya} ppm).`,
+          ]
+        : [
+            `Add ${formatTsp(granTsp)} of **${granules.recName}** to bring free chlorine to ~${target} ppm.${granulesAddCya && cya !== null ? ' They also build up cyanuric acid, which yours is low on.' : ''}`,
+            `Or ${formatLiquid(liqTsp)} of **${liquid.recName}**${granulesAddCya ? ' — adds no cyanuric acid' : ''}.`,
+          ];
+      if (cyaHigh) {
+        advice.push(`Targeting ${target} ppm because your cyanuric acid is at ${cya} ppm — at that level chlorine is much less effective and needs to run higher. **The real fix is a partial drain** (see top of page).`);
+      } else if (cyaElevated) {
+        advice.push(`Targeting ${target} ppm instead of 4 because your cyanuric acid is at ${cya} ppm — elevated CYA binds free chlorine and reduces its sanitizing power.`);
+      }
       out.push({
         key: 'freeCl', label: 'Free Chlorine', value: `${fc}`, unit: 'ppm',
         range: '3–5', status: 'low',
-        chemical: p.recName, amountTsp: tsp,
+        chemical: (preferLiquid ? liquid : granules).recName, amountTsp: preferLiquid ? liqTsp : granTsp,
         action: 'raise free chlorine', acid: false,
-        currentValue: fc, targetValue: target, ppmChange: target - fc,
-        advice: [
-          `Add ${formatTsp(tsp)} of **${p.recName}** to bring free chlorine to ~${target} ppm.`,
-          ...(cyaNote ? [cyaNote] : []),
-        ],
-        math: `To raise free chlorine by ${(target - fc).toFixed(1)} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp of chlorine granules.`,
+        currentValue: fc, targetValue: target, ppmChange: rise,
+        advice,
+        math: `To raise free chlorine by ${rise.toFixed(1)} ppm in ${volume} gallons, you need about ${round1(granTsp)} tsp of chlorine granules, or about ${round1(liqTsp / 6)} fl oz of liquid chlorine.`,
         jets: JETS.noAir, jetsNote: 'Air can off-gas chlorine — keep it off.',
       });
     } else if (fc > 5) {
@@ -694,7 +792,7 @@ function analyze(v, volume, userChemicals = {}) {
           ? [
               `**Drain and refill ${drainLabel}** to reduce cyanuric acid. At ${cya} ppm, chlorine is meaningfully less effective and you'll need to keep dosing higher to compensate.`,
               `CYA only comes out by dilution. Aim to land near 30 ppm after refill.`,
-              `Going forward: consider switching to cal-hypo or liquid chlorine for routine dosing — they sanitize without adding CYA. Keep dichlor only for fast granular shock when needed.`,
+              `Going forward: dose with **Liquid Chlorine** — it sanitizes without adding CYA. Dichlor granules add more with every dose.`,
             ]
           : [
               `**Plan a partial drain** in the next few weeks — drain and refill ${drainLabel} to bring CYA back near 30 ppm.`,
@@ -2507,6 +2605,7 @@ function HotTubChemistry() {
     return () => clearInterval(i);
   }, []);
 
+  const chemsLoaded = useRef(false); // true once saved chemical customizations have been read
   useEffect(() => {
     (async () => {
       const v = await storageGet(KEY.volume);
@@ -2522,13 +2621,16 @@ function HotTubChemistry() {
       if (uc) {
         try { const obj = JSON.parse(uc); if (obj && typeof obj === 'object') setUserChemicals(obj); } catch {}
       }
+      chemsLoaded.current = true;
       const ld = await storageGet(KEY.lastDrain);
       if (ld) setLastDrainState(ld);
     })();
   }, []);
 
-  // Persist userChemicals whenever it changes
+  // Persist userChemicals whenever it changes — but never before the saved copy has been
+  // read, or the empty starting value overwrites it on every launch.
   useEffect(() => {
+    if (!chemsLoaded.current) return;
     storageSet(KEY.userChemicals, JSON.stringify(userChemicals));
   }, [userChemicals]);
 
