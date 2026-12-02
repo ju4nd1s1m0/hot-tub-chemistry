@@ -82,6 +82,23 @@ const KEY = {
 // drained every 3–4 months; with dichlor (which builds CYA) the shorter end is safer.
 const DRAIN_INTERVAL_DAYS = 90;
 
+// Whole calendar days between a past moment and today, in local time — so something logged
+// yesterday evening reads "1 day ago" this morning rather than "today".
+function calendarDaysSince(ts) {
+  const then = new Date(ts);
+  const now = new Date();
+  const a = new Date(then.getFullYear(), then.getMonth(), then.getDate());
+  const b = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.round((b - a) / 86400000));
+}
+
+// Today's date as YYYY-MM-DD in local time. (toISOString gives the UTC date, which is
+// already "tomorrow" during the evening in US time zones.)
+function localDateString(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 async function storageGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
@@ -98,22 +115,41 @@ const MY_CHEMICALS = [
     id: 'phUp',
     label: 'pH Up',
     recName: 'pH Up',
-    productName: 'Sodium carbonate 100%',
-    activeIngredient: 'Sodium carbonate (soda ash)',
-    labelDose: '1 oz / 500 gal for pH 6.8–7.1; 2 oz / 500 gal for pH < 6.8',
+    productName: 'SpaGuard pH Increaser',
+    activeIngredient: 'Sodium carbonate (soda ash) 99.8%',
+    labelDose: 'Per 400 gal: 2 tsp at pH 7.3, 4 tsp at pH 7.2, 6 tsp below 7.2. 1 capful = 2 tsp.',
     unit: 0.2, unitName: 'pH',
-    tspFactor: 0.5,
+    tspFactor: 0.5, // straight-line stand-in for the chart; only used if the chart is unavailable
+    // The chart printed on the bottle, in tsp per 100 gal (its 200 and 400 gal rows).
+    // Rows are checked in order; `from` is the lowest pH the row covers.
+    labelChart: [
+      { from: 7.3, tspPer100: 0.5 },
+      { from: 7.2, tspPer100: 1.0 },
+      { tspPer100: 1.5 },
+    ],
+    // SDS: 99.8% sodium carbonate at 0.99 g/cm³ → 4.87 g per tsp ÷ 105.99 g/mol
+    carbonateMolPerTsp: 0.046,
     usedFor: 'Raises pH when it drops below 7.4',
   },
   {
     id: 'phDown',
     label: 'pH Down',
     recName: 'pH Down',
-    productName: 'Sodium bisulfate 100%',
+    productName: 'SpaGuard pH Decreaser',
     activeIngredient: 'Sodium bisulfate (dry acid)',
-    labelDose: '¼ oz / 500 gal for pH 7.7–8.0; ½ oz / 500 gal for pH > 8.0',
+    labelDose: 'Per 400 gal: ¾ tsp at pH 7.6–7.8, 1½ tsp at 7.8–8.0, 3 tsp at 8.0–8.4, 3½ tsp above 8.4. 1 capful = 2 tsp = ½ oz. Keep pH above 7.2.',
     unit: 0.2, unitName: 'pH',
-    tspFactor: 0.17,
+    tspFactor: 0.19, // straight-line stand-in for the chart; only used if the chart is unavailable
+    // The chart printed on the bottle, in tsp per 100 gal (its 400 gal row).
+    // Rows are checked in order; `upTo` is the highest pH the row covers.
+    labelChart: [
+      { upTo: 7.8, tspPer100: 0.1875 },
+      { upTo: 8.0, tspPer100: 0.375 },
+      { upTo: 8.4, tspPer100: 0.75 },
+      { tspPer100: 0.875 },
+    ],
+    // Label: 2 tsp = ½ oz → 7.09 g per tsp; ~95% sodium bisulfate ÷ 120.06 g per equivalent
+    acidEqPerTsp: 0.056,
     usedFor: 'Lowers pH when it rises above 7.6',
   },
   {
@@ -131,11 +167,14 @@ const MY_CHEMICALS = [
     id: 'alkalinityDown',
     label: 'Alkalinity Down',
     recName: 'pH Down', // same bottle as pH Down
-    productName: 'Sodium bisulfate 100% (same as pH Down)',
+    productName: 'SpaGuard pH Decreaser (same bottle as pH Down)',
     activeIngredient: 'Sodium bisulfate (dry acid)',
-    labelDose: 'Same product as pH Down — see label',
+    labelDose: 'Not on the label — it only covers pH. Dosed one round at a time, stopping at the label\'s pH floor of 7.2.',
     unit: 10, unitName: 'ppm',
+    // Fallback only, for a product whose strength isn't known. With a known strength each round
+    // is sized from the readings instead — see the alkalinity branch in analyze().
     tspFactor: 0.6,
+    acidEqPerTsp: 0.056, // same bottle as pH Down
     usedFor: 'Lowers total alkalinity when it rises above 120 ppm',
   },
   {
@@ -143,12 +182,14 @@ const MY_CHEMICALS = [
     label: 'Chlorine Granules',
     recName: 'Chlorine Granules',
     productName: 'Spa 56 Chlorinating Granules',
-    activeIngredient: 'Sodium dichloro-s-triazinetrione (dichlor) 99%',
-    labelDose: '½ oz / 500 gal raises free chlorine to 2–3 ppm; 1 oz / 500 gal for shock',
+    activeIngredient: 'Sodium dichloro-s-triazinetrione dihydrate (dichlor) 99% — 56% available chlorine',
+    labelDose: '½ oz / 500 gal, then check for a 2–3 ppm residual; 1 oz / 500 gal to superchlorinate. By weight, ½ oz in 500 gal adds about 4 ppm.',
     unit: 5, unitName: 'ppm free chlorine',
-    tspFactor: 1.2,
+    // 56% available chlorine → 2.4 oz per 10,000 gal per 1 ppm → 0.12 oz per 100 gal per 5 ppm
+    // → 0.72 tsp at ~6 tsp of granules per oz. (The label's "2–3 ppm" is the residual left
+    // after the water's chlorine demand, not the amount the dose adds.)
+    tspFactor: 0.72,
     usedFor: 'Sanitizer — raises free chlorine; also used for shock',
-    shockTspFactor: 1.2,
   },
   {
     // Label: 13 fl oz per 10,000 gal yields 1 ppm → 0.13 fl oz (0.78 tsp) per 100 gal per ppm → 3.9 tsp per 5 ppm
@@ -207,9 +248,10 @@ const CHEMICAL_PRESETS = {
       label: 'Soda Ash (Sodium Carbonate)',
       productName: 'Sodium Carbonate 100%',
       activeIngredient: 'Sodium carbonate (soda ash) 100%',
-      labelDose: '1 oz / 500 gal raises pH ~0.2 (for pH 6.8–7.1); 2 oz / 500 gal for pH < 6.8',
+      labelDose: '1 oz / 500 gal for pH 6.8–7.1; 2 oz / 500 gal for pH < 6.8',
       tspFactor: 0.5,
-      examples: 'SpaGuard pH Increaser, Leisure Time Spa Up, HTH Spa pH Up',
+      carbonateMolPerTsp: 0.05, // dense soda ash, ~1.05 g/mL
+      examples: 'Leisure Time Spa Up, HTH Spa pH Up, other soda ash pH increasers',
     },
   ],
   phDown: [
@@ -220,15 +262,20 @@ const CHEMICAL_PRESETS = {
       activeIngredient: 'Sodium bisulfate (dry acid) 93-100%',
       labelDose: '¼ oz / 500 gal for pH 7.7–8.0; ½ oz / 500 gal for pH > 8.0',
       tspFactor: 0.17,
-      examples: 'SpaGuard pH Decreaser, Leisure Time Spa Down, HTH Spa pH Down',
+      acidEqPerTsp: 0.056, // dense granules, ~7 g per tsp
+      examples: 'Leisure Time Spa Down, HTH Spa pH Down, other dry acid pH decreasers',
     },
     {
+      // 31.45% muriatic is ~10 meq of acid per mL; dry acid granules are ~7–11 meq per mL
+      // depending on how densely they pack. So spoon for spoon they are about equal, and this
+      // uses the low end (0.17 × 7.4 / 10) to stay cautious.
       id: 'muriatic-acid',
-      label: 'Muriatic Acid (much stronger — handle carefully)',
+      label: 'Muriatic Acid (liquid — handle carefully)',
       productName: 'Muriatic Acid ~31%',
       activeIngredient: 'Hydrochloric acid 31%',
-      labelDose: 'Use sparingly — about 7× as strong as dry acid by volume',
-      tspFactor: 0.025,
+      labelDose: 'Spoon for spoon, about as strong as dry acid granules. Pour slowly into moving water.',
+      tspFactor: 0.13,
+      acidEqPerTsp: 0.049, // 31.45% HCl is 10 eq per litre
       examples: 'Generic muriatic acid (hardware stores)',
     },
   ],
@@ -251,63 +298,70 @@ const CHEMICAL_PRESETS = {
       activeIngredient: 'Sodium bisulfate (dry acid) 93-100%',
       labelDose: 'Same product as pH Down',
       tspFactor: 0.6,
-      examples: 'SpaGuard pH Decreaser, Leisure Time Spa Down, HTH Spa pH Down',
+      acidEqPerTsp: 0.056,
+      examples: 'Leisure Time Spa Down, HTH Spa pH Down, other dry acid pH decreasers',
     },
     {
+      // Same acid-per-spoon reasoning as the pH Down preset: 0.6 × 7.4 / 10
       id: 'muriatic-acid',
-      label: 'Muriatic Acid',
+      label: 'Muriatic Acid (liquid)',
       productName: 'Muriatic Acid ~31%',
       activeIngredient: 'Hydrochloric acid 31%',
-      labelDose: 'Much stronger — use very sparingly',
-      tspFactor: 0.1,
+      labelDose: 'Spoon for spoon, about as strong as dry acid granules. Pour slowly into moving water.',
+      tspFactor: 0.45,
+      acidEqPerTsp: 0.049,
       examples: 'Generic muriatic acid',
     },
   ],
+  // Granular chlorine is sized by its AVAILABLE chlorine: +5 ppm in 100 gal needs 1.893 g of
+  // chlorine, so 1.893 / (available fraction) grams of product, at ~6 tsp of granules per oz.
+  // Note "dichlor dihydrate 99%" and "56% available chlorine" are the same product — the 99%
+  // is purity, the 56% is strength.
   chlorine: [
     {
       id: 'dichlor-99',
-      label: 'Dichlor 99%',
-      productName: 'Dichlor 99% Granules',
-      activeIngredient: 'Sodium dichloro-s-triazinetrione (dichlor) 99%',
-      labelDose: '½ oz / 500 gal raises chlorine 2–3 ppm; 1 oz / 500 gal for shock',
-      tspFactor: 1.2,
-      examples: 'Spa 56, HTH Spa Sanitizer, Leisure Time Spa Sanitizer',
+      label: 'Dichlor (56% available chlorine)',
+      productName: 'Dichlor Granules',
+      activeIngredient: 'Sodium dichloro-s-triazinetrione dihydrate (dichlor) 99% — 56% available chlorine',
+      labelDose: '~0.6 oz / 500 gal adds 5 ppm free chlorine',
+      tspFactor: 0.72,
+      examples: 'Spa 56 and most spa chlorinating granules (label reads "dihydrate 99%")',
     },
     {
-      id: 'dichlor-56',
-      label: 'Dichlor 56% (dihydrate)',
-      productName: 'Dichlor 56% Granules',
-      activeIngredient: 'Sodium dichloroisocyanurate dihydrate 56%',
-      labelDose: '~1 oz / 500 gal raises chlorine 2–3 ppm',
-      tspFactor: 2.1,
-      examples: 'Generic dichlor pool shock, In The Swim Dichlor 56%',
+      id: 'dichlor-62',
+      label: 'Dichlor (62% available chlorine)',
+      productName: 'Dichlor Granules (anhydrous)',
+      activeIngredient: 'Sodium dichloro-s-triazinetrione (dichlor), anhydrous — 62% available chlorine',
+      labelDose: '~0.55 oz / 500 gal adds 5 ppm free chlorine',
+      tspFactor: 0.65,
+      examples: 'Granules whose label lists 62–63% available chlorine',
     },
     {
       id: 'cal-hypo-65',
       label: 'Calcium Hypochlorite 65%',
       productName: 'Calcium Hypochlorite 65%',
-      activeIngredient: 'Calcium hypochlorite 65%',
-      labelDose: '~0.4 oz / 500 gal raises chlorine 2–3 ppm',
-      tspFactor: 0.92,
-      examples: 'HTH Super Shock, generic cal-hypo granules',
+      activeIngredient: 'Calcium hypochlorite — 65% available chlorine',
+      labelDose: '~0.5 oz / 500 gal adds 5 ppm free chlorine',
+      tspFactor: 0.62,
+      examples: 'Most cal-hypo shock granules',
     },
     {
-      id: 'cal-hypo-78',
-      label: 'Calcium Hypochlorite 78%',
-      productName: 'Calcium Hypochlorite 78%',
-      activeIngredient: 'Calcium hypochlorite 78%',
-      labelDose: '~0.3 oz / 500 gal raises chlorine 2–3 ppm',
-      tspFactor: 0.77,
-      examples: 'In The Swim 78% Cal Hypo',
+      id: 'cal-hypo-73',
+      label: 'Calcium Hypochlorite 73%',
+      productName: 'Calcium Hypochlorite 73%',
+      activeIngredient: 'Calcium hypochlorite — 73% available chlorine',
+      labelDose: '~0.45 oz / 500 gal adds 5 ppm free chlorine',
+      tspFactor: 0.55,
+      examples: 'High-strength cal-hypo shock',
     },
     {
       id: 'lithium-hypo',
       label: 'Lithium Hypochlorite 35%',
       productName: 'Lithium Hypochlorite 35%',
-      activeIngredient: 'Lithium hypochlorite 35%',
-      labelDose: '~0.6 oz / 500 gal raises chlorine 2–3 ppm',
-      tspFactor: 1.5,
-      examples: 'Leisure Time Lithium Shock',
+      activeIngredient: 'Lithium hypochlorite — 35% available chlorine',
+      labelDose: '~0.95 oz / 500 gal adds 5 ppm free chlorine',
+      tspFactor: 1.14,
+      examples: 'Lithium spa shock (mostly discontinued)',
     },
   ],
   // Rule of thumb: 1 gallon of X% liquid raises 10,000 gal by ~X ppm → (128 / X) fl oz per ppm.
@@ -350,24 +404,25 @@ const CHEMICAL_PRESETS = {
       examples: 'Regular-strength bleach — unscented, not splashless',
     },
   ],
+  // +10 ppm (as CaCO3) in 500 gal needs ~28 g of 77% flake or ~22 g of 94% pellets.
   calciumUp: [
     {
-      id: 'cacl2-anhydrous',
-      label: 'Calcium Chloride (Anhydrous Flake)',
-      productName: 'Calcium Chloride 77-94%',
-      activeIngredient: 'Calcium chloride 77-94%',
+      id: 'cacl2-flake',
+      label: 'Calcium Chloride 77–80% (flake)',
+      productName: 'Calcium Chloride Flake 77–80%',
+      activeIngredient: 'Calcium chloride 77–80%',
       labelDose: '2 Tbsp / 500 gal raises calcium ~10 ppm',
       tspFactor: 1.2,
-      examples: 'SpaGuard Calcium Hardness Increaser, Leisure Time Calcium Booster',
+      examples: 'Most spa calcium hardness increasers',
     },
     {
-      id: 'cacl2-dihydrate',
-      label: 'Calcium Chloride (Dihydrate)',
-      productName: 'Calcium Chloride Dihydrate ~99%',
-      activeIngredient: 'Calcium chloride dihydrate ~99%',
-      labelDose: '~2.5 Tbsp / 500 gal raises calcium ~10 ppm',
-      tspFactor: 1.55,
-      examples: 'Generic ice-melt grade calcium chloride',
+      id: 'cacl2-pellet',
+      label: 'Calcium Chloride 94%+ (pellets)',
+      productName: 'Calcium Chloride Pellets 94%+',
+      activeIngredient: 'Calcium chloride 94%+ (anhydrous)',
+      labelDose: '~1.5 Tbsp / 500 gal raises calcium ~10 ppm',
+      tspFactor: 1.0,
+      examples: 'Concentrated hardness increaser, pure pellet ice melt',
     },
   ],
   chlorineNeutralizer: [
@@ -405,12 +460,23 @@ const CHEMICAL_PRESETS = {
 
 // Look up a chemical by id, applying any user override on top of the factory default.
 // userChemicals is a map: { [chemId]: { productName, activeIngredient, labelDose, tspFactor, presetId? } }
+// A customized product must not inherit the default product's label chart or strength, so
+// those are cleared and then filled in from the chosen preset (a manual entry has neither).
 const getChem = (id, userChemicals = {}) => {
   const base = MY_CHEMICALS.find(c => c.id === id);
   if (!base) return null;
   const override = userChemicals[id];
-  return override ? { ...base, ...override } : base;
+  if (!override) return base;
+  const preset = override.presetId ? (CHEMICAL_PRESETS[id] || []).find(p => p.id === override.presetId) : null;
+  return {
+    ...base,
+    ...override,
+    labelChart: null,
+    acidEqPerTsp: preset?.acidEqPerTsp ?? null,
+    carbonateMolPerTsp: preset?.carbonateMolPerTsp ?? null,
+  };
 };
+const lookupChem = getChem; // analyze() has a local helper of the same name
 
 // ─────────────────────────────────────────────────────────────────
 // Theme
@@ -445,15 +511,17 @@ function formatTsp(tsp) {
 function formatLiquid(tsp) {
   if (tsp == null || isNaN(tsp)) return '—';
   if (tsp < 0.2) return 'a few drops';
-  if (tsp < 2.25) return formatTsp(tsp);
-  const tbsp = Math.round((tsp / 3) * 2) / 2; // nearest ½ tbsp
-  if (tbsp < 2) return `${tbsp} tbsp`;
+  if (tsp < 2.875) return formatTsp(tsp);              // ¼ tsp steps, up to 2.75 tsp
+  if (tsp < 5.625) {                                   // 1 – 1.75 tbsp in ¼ tbsp steps
+    return `${Math.round((tsp / 3) * 4) / 4} tbsp`;
+  }
+  const tbsp = Math.round((tsp / 3) * 2) / 2;          // from 1 fl oz: ½ tbsp (¼ fl oz) steps
   if (tbsp < 16) return `${tbsp / 2} fl oz (${tbsp} tbsp)`;
-  const flOz = Math.round(tsp / 6);
+  const flOz = Math.round(tsp / 6);                    // from 8 fl oz: whole fluid ounces
   return `${flOz} fl oz (${(flOz / 8).toFixed(1)} cups)`;
 }
 
-const ORDER ={ alkalinity: 1, ph: 2, calcium: 3, cya: 4, combinedCl: 5, freeCl: 6 };
+const ORDER = { alkalinity: 1, ph: 2, calcium: 3, cya: 4, combinedCl: 5, freeCl: 6 };
 
 const JETS = {
   noAir:      { icon: Droplets, label: 'Jets · no air' },
@@ -502,13 +570,107 @@ const PARAM_INFO = {
   },
 };
 
+// ─────────────────────────────────────────────────────────────────
+// Water model — sizes pH and alkalinity doses from the readings
+// ─────────────────────────────────────────────────────────────────
+// Carbonate + cyanurate equilibrium for spa water at about 100°F, closed to the air while
+// the dose mixes in. The constants are the textbook values at 38°C adjusted for a typical
+// spa's dissolved solids (~1000 ppm). "Alkalinity" is what the drop test measures:
+// bicarbonate and carbonate, plus the part carried by cyanuric acid.
+const WATER = { k1: 10 ** -6.233, k2: 10 ** -10.03, kCya: 10 ** -6.783, kw: 10 ** -13.485 };
+const PPM_PER_EQ = 50043.5;      // ppm alkalinity (as CaCO3) per equivalent per litre
+const LITERS_PER_GAL = 3.785411784;
+const CYA_MG_PER_MOL = 129070;
+const PH_TARGET = 7.5;
+const PH_FLOOR = 7.2;            // pH Decreaser label: "do not allow pH to drop below 7.2"
+const ASSUMED_CYA = 30;          // used when a test has no cyanuric acid reading
+
+// Alkalinity (eq) carried per mole of total carbonate at a given pH
+function carbonateShare(pH) {
+  const h = 10 ** -pH;
+  const d = h * h + h * WATER.k1 + WATER.k1 * WATER.k2;
+  return (h * WATER.k1 + 2 * WATER.k1 * WATER.k2) / d;
+}
+// Alkalinity (eq/L) from everything that isn't carbonate: cyanurate, hydroxide, minus hydrogen ion
+function otherAlkalinity(pH, cyaPpm) {
+  const h = 10 ** -pH;
+  return (cyaPpm / CYA_MG_PER_MOL) * (WATER.kCya / (h + WATER.kCya)) + WATER.kw / h - h;
+}
+// Total carbonate (mol/L) implied by a pH and alkalinity reading. Null if the readings can't both be right.
+function totalCarbonate(pH, taPpm, cyaPpm) {
+  const ct = (taPpm / PPM_PER_EQ - otherAlkalinity(pH, cyaPpm)) / carbonateShare(pH);
+  return ct > 0 && isFinite(ct) ? ct : null;
+}
+// Strong acid (eq/L) to bring pH from `from` down to `to`. Null if it can't be worked out.
+function acidDemand(from, to, taPpm, cyaPpm) {
+  const ct = totalCarbonate(from, taPpm, cyaPpm);
+  if (ct === null || !(to < from)) return null;
+  const eq = taPpm / PPM_PER_EQ - (ct * carbonateShare(to) + otherAlkalinity(to, cyaPpm));
+  return eq > 0 && isFinite(eq) ? eq : null;
+}
+// Soda ash (mol/L) to bring pH from `from` up to `to`. Each mole adds two equivalents of
+// alkalinity and one mole of carbonate. Null if it can't be worked out.
+function sodaAshDemand(from, to, taPpm, cyaPpm) {
+  const ct = totalCarbonate(from, taPpm, cyaPpm);
+  if (ct === null || !(to > from)) return null;
+  const share = carbonateShare(to);
+  const mol = (taPpm / PPM_PER_EQ - ct * share - otherAlkalinity(to, cyaPpm)) / (share - 2);
+  return mol > 0 && isFinite(mol) ? mol : null;
+}
+
+// Dose from a label chart (tsp per 100 gal). Rows are checked in order.
+function labelChartDose(chart, pH) {
+  const row = chart.find(r => (r.upTo === undefined || pH <= r.upTo + 1e-9) && (r.from === undefined || pH >= r.from - 1e-9));
+  return row ? row.tspPer100 : null;
+}
+
+// pH Up / pH Down dose, best information first:
+//   'sized'  — the test has an alkalinity reading and the product's strength is known:
+//              worked out from the chemistry to land on 7.5
+//   'label'  — otherwise, the amount on the bottle's own chart for this pH
+//   'factor' — a product with no chart on file: its simple per-0.2-pH factor
+// A sized dose is capped against the largest single dose the label (or factor) gives:
+// pH Down at 1½ times it, pH Up at exactly it. pH Up gets the tighter cap because it also
+// raises alkalinity, and running the air pushes pH up further on its own.
+function phDose(direction, pH, ta, cya, volume, chem) {
+  const scale = volume / 100;
+  const up = direction === 'up';
+  const steps = (up ? PH_TARGET - pH : pH - PH_TARGET) / 0.2;
+  const maxSteps = up ? 5 : 3.5;
+  const factorTsp = Math.min(steps, maxSteps) * chem.tspFactor * scale;
+  const chartTsp = chem.labelChart ? labelChartDose(chem.labelChart, pH) : null;
+  const labelTsp = chartTsp !== null ? chartTsp * scale : null;
+  const largest = chem.labelChart
+    ? Math.max(...chem.labelChart.map(r => r.tspPer100)) * scale
+    : maxSteps * chem.tspFactor * scale;
+
+  if (ta !== null) {
+    const cyaPpm = cya !== null ? cya : ASSUMED_CYA;
+    const litres = volume * LITERS_PER_GAL;
+    let sized = null;
+    let eqPerTsp = 0; // alkalinity equivalents one teaspoon adds (soda ash) or removes (acid)
+    if (up && chem.carbonateMolPerTsp) {
+      const mol = sodaAshDemand(pH, PH_TARGET, ta, cyaPpm);
+      eqPerTsp = 2 * chem.carbonateMolPerTsp;
+      if (mol !== null) sized = (mol * litres) / chem.carbonateMolPerTsp;
+    } else if (!up && chem.acidEqPerTsp) {
+      const eq = acidDemand(pH, PH_TARGET, ta, cyaPpm);
+      eqPerTsp = chem.acidEqPerTsp;
+      if (eq !== null) sized = (eq * litres) / chem.acidEqPerTsp;
+    }
+    if (sized !== null) {
+      const limit = largest * (up ? 1 : 1.5);
+      const tsp = Math.min(sized, limit);
+      const alkChange = Math.round(((tsp * eqPerTsp) / litres) * PPM_PER_EQ);
+      return { tsp, basis: 'sized', limited: sized > limit + 1e-9, labelTsp, alkChange };
+    }
+  }
+  if (labelTsp !== null) return { tsp: labelTsp, basis: 'label', limited: false, labelTsp };
+  return { tsp: factorTsp, basis: 'factor', limited: steps > maxSteps + 1e-9, labelTsp: null };
+}
+
 function analyze(v, volume, userChemicals = {}) {
-  const getChem = (id) => {
-    const base = MY_CHEMICALS.find(c => c.id === id);
-    if (!base) return null;
-    const override = userChemicals[id];
-    return override ? { ...base, ...override } : base;
-  };
+  const getChem = (id) => lookupChem(id, userChemicals);
   const out = [];
   const num = (s) => { const n = parseFloat(s); return isNaN(n) ? null : n; };
   const scale = volume / 100;
@@ -539,18 +701,34 @@ function analyze(v, volume, userChemicals = {}) {
       });
     } else if (ta > 120) {
       const p = getChem('alkalinityDown');
-      const tsp = ((ta - 100) / 10) * p.tspFactor * scale;
+      // Acid lowers alkalinity and pH together, so the whole gap can't safely go in one dose.
+      // With a known product strength, one round is sized from the readings: enough acid to
+      // take pH down to 7.2 and no lower, and never past the 100 ppm target. Aerate, re-test, repeat.
+      const fromPh = ph !== null ? ph : PH_TARGET; // no pH reading → assume mid-range, which keeps the round small
+      const roundEq = p.acidEqPerTsp ? acidDemand(fromPh, PH_FLOOR, ta, cya !== null ? cya : ASSUMED_CYA) : null;
+      let tsp, expectedDrop, math;
+      if (roundEq !== null) {
+        const eq = Math.min(roundEq, (ta - 100) / PPM_PER_EQ);
+        tsp = (eq * volume * LITERS_PER_GAL) / p.acidEqPerTsp;
+        expectedDrop = Math.max(1, Math.round(eq * PPM_PER_EQ));
+        math = `Acid lowers alkalinity and pH together. This round is sized to take pH from ${ph !== null ? ph.toFixed(1) : 'about 7.5'} down to 7.2 and no lower, which removes about ${expectedDrop} ppm of alkalinity. Aerating brings pH back up without raising alkalinity, and the higher pH climbs before the next round, the more that round can remove.`;
+      } else {
+        // Product strength unknown: simple factor, roughly a third of the gap per round (gap capped at 50)
+        tsp = (Math.min(ta - 100, 50) / 10) * p.tspFactor * scale;
+        expectedDrop = Math.max(5, Math.round(((tsp / scale) * 6) / 5) * 5);
+        math = `Acid lowers alkalinity and pH together. Enough acid to remove all ${ta - 100} ppm at once would crash pH, so this is one partial round. Aerating brings pH back up without raising alkalinity, then you go again.`;
+      }
       out.push({
         key: 'alkalinity', label: 'Total Alkalinity', value: `${ta}`, unit: 'ppm',
         range: '80–120', status: 'high',
         chemical: p.recName, amountTsp: tsp,
         action: 'lower alkalinity', acid: true,
-        currentValue: ta, targetValue: 100, ppmChange: ta - 100,
+        currentValue: ta, targetValue: 100, ppmChange: expectedDrop,
         advice: [
-          `Add ${formatTsp(tsp)} of **${p.recName}** (same bottle you'd use for pH) to reach ~100 ppm.`,
-          `Then aerate with the cover off to recover pH.`,
+          `Add ${formatTsp(tsp)} of **${p.recName}** (same bottle you'd use for pH). Expect alkalinity to drop about ${expectedDrop} ppm — it takes a few rounds.`,
+          `Then aerate with the cover off until pH climbs back to about 7.8, re-test, and repeat until alkalinity reads 80–120.`,
         ],
-        math: `pH Down lowers both pH and alkalinity. To drop alkalinity by ${ta - 100} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp. Aerating afterward brings pH back up while leaving alkalinity where you want it.`,
+        math,
         jets: JETS.thenAerate, jetsNote: 'Add with jets only. After 30 min, run jets + air for hours to recover pH.',
         waitMinutes: 30, waitAfter: '30 min, then aerate',
       });
@@ -559,36 +737,62 @@ function analyze(v, volume, userChemicals = {}) {
     }
   }
 
-  // pH
+  // pH — sized from the alkalinity reading when the test has one, otherwise the bottle's chart
+  const phAdvice = (p, d, verb) => {
+    const amount = formatTsp(d.tsp);
+    if (d.limited) return `Add ${amount} of **${p.recName}** — the most to add at once. It won't reach 7.5 in one go, so re-test after 30 minutes before adding more.`;
+    return d.basis === 'sized' ? `Add ${amount} of **${p.recName}** to bring pH to about 7.5.`
+      : d.basis === 'label' ? `Add ${amount} of **${p.recName}** — the amount on the bottle's chart for this pH. Re-test after 30 minutes.`
+      : `Add ${amount} of **${p.recName}** to ${verb} pH toward 7.5, then re-test.`;
+  };
+  const phMath = (d, chartNote, alkVerb) => {
+    if (d.basis === 'sized') {
+      const readings = `pH ${ph.toFixed(1)}, alkalinity ${ta} ppm${cya !== null ? `, cyanuric acid ${cya} ppm` : ''}`;
+      const sideEffect = d.alkChange >= 1 ? ` This dose also ${alkVerb} alkalinity by about ${d.alkChange} ppm.` : '';
+      if (d.limited) return `Your readings (${readings}) call for more than this to reach 7.5, but that's too much to add in one go.${sideEffect}`;
+      return `Sized from your readings: ${readings}. More alkalinity means more buffering, so it takes more product to move pH the same distance.${sideEffect}${d.labelTsp !== null ? ` The chart on the bottle gives ${formatTsp(d.labelTsp)} for this pH${chartNote}.` : ''}`;
+    }
+    if (d.basis === 'label') {
+      return ta !== null
+        ? `An alkalinity reading of ${ta} ppm is too low to size this dose from${cya !== null ? ` — with cyanuric acid at ${cya} ppm it should read higher, so re-run both tests` : ''}. This is the dose from the chart on the bottle, scaled to ${volume} gallons.`
+        : `This test has no alkalinity reading, so this is the dose from the chart on the bottle, scaled to ${volume} gallons. A Full test includes alkalinity, and then the dose is sized to land on 7.5.`;
+    }
+    return `This is the product's standard amount for a pH of ${ph.toFixed(1)}, scaled to ${volume} gallons: about ${round1(d.tsp)} tsp. How far pH really moves depends on your alkalinity, so re-test.`;
+  };
+
   if (ph !== null) {
     if (ph < 7.4) {
       const p = getChem('phUp');
-      const tsp = ((7.5 - ph) / 0.2) * p.tspFactor * scale;
+      const d = phDose('up', ph, ta, cya, volume, p);
       out.push({
         key: 'ph', label: 'pH', value: ph.toFixed(1), unit: '',
         range: '7.4–7.6', status: 'low',
-        chemical: p.recName, amountTsp: tsp,
+        chemical: p.recName, amountTsp: d.tsp,
         action: 'raise pH', acid: false,
         currentValue: ph, targetValue: 7.5, ppmChange: 7.5 - ph,
-        advice: [
-          `Add ${formatTsp(tsp)} of **${p.recName}** to reach ~7.5.`,
-          `Or just run jets with air on for a few hours if pH is only slightly low.`,
-        ],
-        math: `To raise pH from ${ph} to 7.5 in ${volume} gallons, you need about ${round1(tsp)} tsp of pH Up. (Or aeration alone can bring pH up over a few hours by releasing CO2.)`,
+        advice: d.limited
+          ? [phAdvice(p, d, 'raise')]
+          : [phAdvice(p, d, 'raise'), `Or just run jets with air on for a few hours if pH is only slightly low.`],
+        math: `${phMath(d, '', 'raises')} (Aeration alone also raises pH over a few hours by releasing CO2.)`,
         jets: JETS.withAir, jetsNote: 'Air drives off CO2 and raises pH naturally.',
         waitMinutes: 30, waitAfter: '30 min before chlorine',
       });
     } else if (ph > 7.6) {
       const p = getChem('phDown');
-      const tsp = ((ph - 7.5) / 0.2) * p.tspFactor * scale;
+      const d = phDose('down', ph, ta, cya, volume, p);
+      // Low alkalinity gets raised first (step 1), and that adds buffering. The dose is still
+      // sized for the water as tested — the cautious side — so it lands a little short.
+      const afterAlkalinityUp = ta !== null && ta < 80 && d.basis === 'sized' && !d.limited;
       out.push({
         key: 'ph', label: 'pH', value: ph.toFixed(1), unit: '',
         range: '7.4–7.6', status: 'high',
-        chemical: p.recName, amountTsp: tsp,
+        chemical: p.recName, amountTsp: d.tsp,
         action: 'lower pH', acid: true,
         currentValue: ph, targetValue: 7.5, ppmChange: ph - 7.5,
-        advice: [`Add ${formatTsp(tsp)} of **${p.recName}** to lower pH to ~7.5.`],
-        math: `To lower pH from ${ph} to 7.5 in ${volume} gallons, you need about ${round1(tsp)} tsp of pH Down.`,
+        advice: [afterAlkalinityUp
+          ? `Add ${formatTsp(d.tsp)} of **${p.recName}** after step 1. Raising alkalinity adds buffering, so expect pH to land a little above 7.5 — re-test after 30 minutes.`
+          : phAdvice(p, d, 'lower')],
+        math: phMath(d, ', written for alkalinity of 125 ppm or more and meant to be repeated', 'lowers'),
         jets: JETS.noAir, jetsNote: 'Air would raise pH and fight the dose.',
         waitMinutes: 30, waitAfter: '30 min before chlorine',
       });
@@ -611,12 +815,17 @@ function analyze(v, volume, userChemicals = {}) {
   if (fc !== null && tc !== null) cc = Math.max(0, tc - fc);
   if (fc !== null) {
     const ccHigh = cc !== null && cc > 0.5;
-    const cyaElevated = cya !== null && cya >= 50;
+    const cyaElevated = cya !== null && cya > 50;
     const cyaHigh = cya !== null && cya >= 80;
     if (ccHigh) {
       const altShock = getChem('nonChlorineShock');
       const mpsTsp = altShock ? altShock.tspFactor * scale : null;
-      const targetFC = Math.max(10, cc * 10);
+      // Standard breakpoint rule: bring free chlorine to 10× the combined chlorine, never less
+      // than 10. Capped at 20 ppm: with no cap, a combined reading of 5 would call for 50 ppm,
+      // which the test kit can't read and which takes the tub out of use for days.
+      const SHOCK_MAX = 20;
+      const shockCapped = cc * 10 > SHOCK_MAX;
+      const targetFC = Math.min(SHOCK_MAX, Math.max(10, cc * 10));
       const fcNeeded = targetFC - fc;
       const granTsp = chlorineTsp(granules, fcNeeded);
       const liqTsp = chlorineTsp(liquid, fcNeeded);
@@ -669,19 +878,21 @@ function analyze(v, volume, userChemicals = {}) {
               `Or ${formatLiquid(liqTsp)} of **${liquid.recName}**${granulesAddCya ? ' — no added cyanuric acid' : ''}.`,
             ];
         if (mpsTsp) advice.push(`Or ${formatTsp(mpsTsp)} of **${altShock.recName}** — won't raise chlorine.`);
+        if (shockCapped) advice.push(`That's the most to add in one go. Combined chlorine this high often means the water is spent — if one shock doesn't clear it, drain and refill.`);
         out.push({
           ...shockCard,
           chemical: (preferLiquid ? liquid : granules).recName, amountTsp: preferLiquid ? liqTsp : granTsp,
           currentValue: fc, targetValue: targetFC, ppmChange: fcNeeded,
           advice,
-          math: `When combined chlorine is high, you need to push the free chlorine to about 10× that level to fully sanitize and burn off the used-up chlorine. That's why this dose is so much bigger than usual.`,
+          math: `When combined chlorine is high, you need to push the free chlorine to about 10× that level to fully sanitize and burn off the used-up chlorine. That's why this dose is so much bigger than usual.${shockCapped ? ` The rule would call for ${(cc * 10).toFixed(0)} ppm here; the app stops at ${SHOCK_MAX}.` : ''}`,
           jets: JETS.noAir, jetsNote: 'Air off-gasses chlorine. Cover off after to let free chlorine drop.',
           waitMinutes: null, waitAfter: 'until free chlorine drops below 5 ppm',
         });
       }
     } else if (fc < 3) {
-      // CYA-aware target: with elevated CYA, free chlorine has to be higher to be effective
-      const target = cyaHigh ? 6 : cyaElevated ? 5 : 4;
+      // CYA-aware target: elevated CYA weakens chlorine, so aim for the top of the 3–5 range.
+      // Never above 5 — the app flags anything over 5 as too high to soak in.
+      const target = cyaElevated ? 5 : 4;
       const rise = target - fc;
       const granTsp = chlorineTsp(granules, rise);
       const liqTsp = chlorineTsp(liquid, rise);
@@ -695,9 +906,9 @@ function analyze(v, volume, userChemicals = {}) {
             `Or ${formatLiquid(liqTsp)} of **${liquid.recName}**${granulesAddCya ? ' — adds no cyanuric acid' : ''}.`,
           ];
       if (cyaHigh) {
-        advice.push(`Targeting ${target} ppm because your cyanuric acid is at ${cya} ppm — at that level chlorine is much less effective and needs to run higher. **The real fix is a partial drain** (see top of page).`);
+        advice.push(`Aiming for ${target} ppm, the top of the range, because your cyanuric acid is at ${cya} ppm and that makes chlorine much less effective. **The real fix is a partial drain** (see top of page).`);
       } else if (cyaElevated) {
-        advice.push(`Targeting ${target} ppm instead of 4 because your cyanuric acid is at ${cya} ppm — elevated CYA binds free chlorine and reduces its sanitizing power.`);
+        advice.push(`Aiming for ${target} ppm instead of 4 because your cyanuric acid is at ${cya} ppm — elevated CYA binds free chlorine and weakens it.`);
       }
       out.push({
         key: 'freeCl', label: 'Free Chlorine', value: `${fc}`, unit: 'ppm',
@@ -722,7 +933,7 @@ function analyze(v, volume, userChemicals = {}) {
           `Leave the cover off with jets + air for a few hours.`,
           `Or add ${formatTsp(tsp)} of **${p.recName}** for a faster drop.`,
         ],
-        math: `To drop free chlorine by ${(fc - 4).toFixed(1)} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp of neutralizer. Leaving the cover off works too — it just takes longer.`,
+        math: `To drop free chlorine by ${(fc - 4).toFixed(1)} ppm in ${volume} gallons, you need about ${round1(tsp)} tsp of neutralizer. This uses the maker's lower figure (1 oz per 10,000 gal per ppm) so it won't strip out all the chlorine; the chart printed on the bottle runs about 1.6× higher. If it lands short, re-test and add a little more. Leaving the cover off works too — it just takes longer.`,
         jets: JETS.aerateOnly, jetsNote: 'Air helps either way.',
       });
     } else {
@@ -750,7 +961,10 @@ function analyze(v, volume, userChemicals = {}) {
       out.push({
         key: 'calcium', label: 'Calcium Hardness', value: `${ch}`, unit: 'ppm',
         range: '150–250', status: 'high',
-        advice: [`Can't be lowered chemically. Drain ~${drainPct.toFixed(0)}% and refill.`],
+        advice: [
+          `Can't be lowered chemically. Drain about ${drainPct.toFixed(0)}% and refill.`,
+          `That assumes soft fill water. If your tap water carries calcium too, it takes a bigger drain — test the tap first.`,
+        ],
       });
     } else {
       out.push({ key: 'calcium', label: 'Calcium Hardness', value: `${ch}`, unit: 'ppm', range: '150–250', status: 'ok', advice: 'In range.' });
@@ -825,6 +1039,25 @@ function analyze(v, volume, userChemicals = {}) {
       ];
       phR.math = 'Alkalinity Up raises both alkalinity and pH. One dose handles both.';
       phR.jets = JETS.either; phR.jetsNote = 'Optional air bump after step 1.';
+      phR.waitMinutes = null; phR.waitAfter = null; phR.merged = true;
+    } else if (taR.status === 'high' && phR.status === 'low') {
+      // Acid would push an already-low pH lower, and pH Up would push alkalinity higher.
+      // Aeration raises pH without touching alkalinity, so it goes first.
+      taR.amountTsp = null; taR.chemical = null; taR.acid = false;
+      taR.advice = [
+        `Don't add acid yet — pH is already low (${ph}). Aerate first: cover off, jets and air on, until pH is back to about 7.6.`,
+        `Then re-test and lower alkalinity with **pH Down**.`,
+      ];
+      taR.math = 'Acid lowers alkalinity and pH together. Aeration raises pH without changing alkalinity, so with pH already low it has to come first.';
+      taR.jets = JETS.aerateOnly; taR.jetsNote = 'Air drives off CO2 and raises pH.';
+      taR.waitMinutes = null; taR.waitAfter = null;
+      phR.amountTsp = null; phR.chemical = null; phR.acid = false;
+      phR.advice = [
+        `Skipped — **pH Up** would push alkalinity even higher.`,
+        `The aeration in step 1 raises pH on its own.`,
+      ];
+      phR.math = 'With alkalinity high, aerating raises pH quickly and adds nothing to the water.';
+      phR.jets = JETS.withAir; phR.jetsNote = 'Same aeration as step 1.';
       phR.waitMinutes = null; phR.waitAfter = null; phR.merged = true;
     }
   }
@@ -1057,15 +1290,15 @@ function WelcomeSheet({ open, onClose }) {
   );
 }
 
-function formatAge(ms) {
-  if (ms == null) return null;
-  const days = Math.floor(ms / (1000 * 60 * 60 * 24));
+function formatAge(days) {
+  if (days == null) return null;
   if (days < 1) return 'today';
   if (days === 1) return 'yesterday';
   if (days < 7) return `${days} days ago`;
   if (days < 14) return 'a week ago';
   if (days < 30) return `${Math.floor(days / 7)} weeks ago`;
-  return `${Math.floor(days / 30)} months ago`;
+  const months = Math.floor(days / 30);
+  return months === 1 ? 'a month ago' : `${months} months ago`;
 }
 
 function PickerSheet({ open, onClose, field, value, onChange, onShowTest, history }) {
@@ -1088,7 +1321,7 @@ function PickerSheet({ open, onClose, field, value, onChange, onShowTest, histor
     if (!history || history.length === 0) return null;
     for (let i = history.length - 1; i >= 0; i--) {
       const v = history[i].values?.[field];
-      if (v != null && v !== '') return { value: v, age: Date.now() - history[i].ts };
+      if (v != null && v !== '') return { value: v, days: calendarDaysSince(history[i].ts) };
     }
     return null;
   })();
@@ -1118,7 +1351,7 @@ function PickerSheet({ open, onClose, field, value, onChange, onShowTest, histor
       {lastReading && (
         <div className="mb-3 text-[12px] text-[#86868b] flex items-center gap-1.5 px-1">
           <History size={11} strokeWidth={2.2} className="text-[#a1a1a6]" />
-          <span>Last reading: <span className="text-[#1d1d1f] font-semibold tabular-nums">{lastReading.value}{info?.unit ? ` ${info.unit}` : ''}</span> · {formatAge(lastReading.age)}</span>
+          <span>Last reading: <span className="text-[#1d1d1f] font-semibold tabular-nums">{lastReading.value}{info?.unit ? ` ${info.unit}` : ''}</span> · {formatAge(lastReading.days)}</span>
         </div>
       )}
 
@@ -1905,7 +2138,7 @@ function CarePage({ onBack, lastDrain, setLastDrain, userChemicals }) {
   const [dateInput, setDateInput] = useState('');
 
   const daysSince = lastDrain
-    ? Math.floor((Date.now() - new Date(lastDrain).getTime()) / (1000 * 60 * 60 * 24))
+    ? calendarDaysSince(lastDrain)
     : null;
   const overdue = daysSince != null && daysSince >= DRAIN_INTERVAL_DAYS;
   const dateLabel = formatDrainDate(lastDrain);
@@ -2023,7 +2256,7 @@ function CarePage({ onBack, lastDrain, setLastDrain, userChemicals }) {
                 <input
                   type="date"
                   value={dateInput}
-                  max={new Date().toISOString().slice(0, 10)}
+                  max={localDateString()}
                   onChange={e => setDateInput(e.target.value)}
                   className="flex-1 bg-white border border-black/10 rounded-lg px-3 py-2 text-[14px] text-[#1d1d1f] outline-none focus:border-[#007aff]"
                   style={{ color: '#1d1d1f', backgroundColor: '#ffffff' }}
@@ -2072,6 +2305,19 @@ function CarePage({ onBack, lastDrain, setLastDrain, userChemicals }) {
       </p>
     </>
   );
+}
+
+// One line on each chemical's card saying how its dose is worked out
+function doseBasisLine(c) {
+  const factor = `${c.tspFactor} tsp per 100 gal per ${c.unit} ${c.unitName}`;
+  if (c.id === 'alkalinityDown') {
+    return c.acidEqPerTsp ? 'Sized one round at a time from your pH and alkalinity readings' : factor;
+  }
+  if (c.id === 'phUp' || c.id === 'phDown') {
+    if (!(c.acidEqPerTsp || c.carbonateMolPerTsp)) return factor;
+    return `Sized from your alkalinity reading when the test has one; otherwise ${c.labelChart ? 'the label chart' : factor}`;
+  }
+  return factor;
 }
 
 function MyChemicalsPage({ onBack, userChemicals, setUserChemicals }) {
@@ -2180,7 +2426,7 @@ function MyChemicalsPage({ onBack, userChemicals, setUserChemicals }) {
                 </div>
 
                 <div className="text-[11px] text-[#86868b] mt-2.5 font-medium tabular-nums">
-                  {c.tspFactor} tsp per 100 gal per {c.unit} {c.unitName}
+                  {doseBasisLine(c)}
                 </div>
                 <div className="text-[11.5px] text-[#86868b] mt-1.5 leading-snug">
                   <span className="font-medium text-[#1d1d1f]">Used when:</span> {c.usedFor}
@@ -2582,7 +2828,7 @@ function HotTubChemistry() {
     for (let i = history.length - 1; i >= 0; i--) {
       const v = history[i].values?.cya;
       if (v != null && String(v).trim() !== '') {
-        return Math.floor((Date.now() - history[i].ts) / (1000 * 60 * 60 * 24));
+        return calendarDaysSince(history[i].ts);
       }
     }
     return null; // never tested
@@ -2727,12 +2973,11 @@ function HotTubChemistry() {
   const completedCount = results ? results.filter(r => r.step && stepStates[r.key]?.status === 'done').length : 0;
   const anyValueEntered = Object.values(values).some(v => v !== '');
 
-  const lastTestAge = history.length > 0 ? (Date.now() - history[history.length - 1].ts) : null;
-  const daysSinceTest = lastTestAge ? Math.floor(lastTestAge / (1000 * 60 * 60 * 24)) : null;
+  const daysSinceTest = history.length > 0 ? calendarDaysSince(history[history.length - 1].ts) : null;
   const showTestReminder = daysSinceTest != null && daysSinceTest >= 7 && view === 'analyze' && !results;
 
   const daysSinceDrain = lastDrain
-    ? Math.floor((Date.now() - new Date(lastDrain).getTime()) / (1000 * 60 * 60 * 24))
+    ? calendarDaysSince(lastDrain)
     : null;
   const drainOverdue = daysSinceDrain != null && daysSinceDrain >= DRAIN_INTERVAL_DAYS;
   const showDrainReminder = drainOverdue && view === 'analyze' && !results;
@@ -2924,7 +3169,7 @@ function HotTubChemistry() {
                       }
                       // Results
                       const cyaVal = parseFloat(values.cya);
-                      const showDrainBanner = !isNaN(cyaVal) && cyaVal >= 50;
+                      const showDrainBanner = !isNaN(cyaVal) && cyaVal > 50;
                       const drainUrgent = !isNaN(cyaVal) && cyaVal >= 80;
                       const drainPctNum = showDrainBanner ? ((cyaVal - 30) / cyaVal) * 100 : 0;
                       const drainFractionLabel = drainPctNum < 35 ? 'about ⅓ of the water' :
